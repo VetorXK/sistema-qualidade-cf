@@ -1,131 +1,194 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import * as XLSX from 'xlsx';
 
-// Definição dos Pesos
-const PESOS = {
-  'LEVE': 1,
-  'MEDIO': 3,
-  'GRAVE': 5,
-  'GRAVISSIMO': 10,
-  'NAO': 0
-};
+// Tipagens para o sistema
+interface RegraBonus {
+  categoria: string;
+  minAcerto: number;
+  premio: number;
+}
 
-interface Analise {
-  nome: string;
-  total: number;
-  errados: number;
-  pesosAcumulados: number;
-  contagem: { LEVE: number, MEDIO: number, GRAVE: number, GRAVISSIMO: number };
-  percentualAcerto: number;
-  scoreFinal: number;
-  rank?: number;
-  homeOffice?: boolean;
+interface Config {
+  vagasHO: number;
+  acertoCorteHO: number;
+  pesos: { LEVE: number; MEDIO: number; GRAVE: number; GRAVISSIMO: number };
+  bonificacoes: RegraBonus[];
 }
 
 export default function App() {
-  const [ranking, setRanking] = useState<Analise[]>([]);
+  // --- ESTADOS ---
+  const [listaOriginal, setListaOriginal] = useState<any[]>([]);
+  const [config, setConfig] = useState<Config>({
+    vagasHO: 20,
+    acertoCorteHO: 90,
+    pesos: { LEVE: 1, MEDIO: 3, GRAVE: 5, GRAVISSIMO: 10 },
+    bonificacoes: [
+      { categoria: 'Diamante', minAcerto: 100, premio: 200 },
+      { categoria: 'Ouro', minAcerto: 98, premio: 100 },
+    ]
+  });
+  const [showConfig, setShowConfig] = useState(false);
+  
+  // Filtros
+  const [filtroNome, setFiltroNome] = useState('');
+  const [filtroStatus, setFiltroStatus] = useState('Todos');
 
+  // --- LÓGICA DE PROCESSAMENTO ---
   const processarPlanilha = (e: any) => {
     const file = e.target.files[0];
     const reader = new FileReader();
-
     reader.onload = (evt) => {
       const data = evt.target?.result;
       const wb = XLSX.read(data, { type: 'binary' });
       const ws = wb.Sheets[wb.SheetNames[0]];
-      const rawData: any[] = XLSX.utils.sheet_to_json(ws);
+      const raw: any[] = XLSX.utils.sheet_to_json(ws);
 
-      const mapa = new Map<string, Analise>();
-
-      rawData.forEach((linha) => {
+      const mapa = new Map();
+      raw.forEach(linha => {
         const nome = linha["Operador 2"];
         if (!nome) return;
-
-        const sev = String(linha["SEVERIDADE"] || "NAO").toUpperCase().trim() as keyof typeof PESOS;
         const status = String(linha[" Status Atendimento"]).trim();
+        const sev = String(linha["SEVERIDADE"] || "").toUpperCase().trim();
 
         if (!mapa.has(nome)) {
-          mapa.set(nome, { 
-            nome, total: 0, errados: 0, pesosAcumulados: 0,
-            contagem: { LEVE: 0, MEDIO: 0, GRAVE: 0, GRAVISSIMO: 0 },
-            percentualAcerto: 0, scoreFinal: 0
-          });
+          mapa.set(nome, { nome, total: 0, erros: 0, L: 0, M: 0, G: 0, GG: 0, pesoTotal: 0 });
         }
-
-        const stats = mapa.get(nome)!;
-        stats.total += 1;
-
+        const item = mapa.get(nome);
+        item.total++;
         if (status === "NÃO CONFERE") {
-          stats.errados += 1;
-          const peso = PESOS[sev] || 0;
-          stats.pesosAcumulados += peso;
-          if (stats.contagem[sev as keyof typeof stats.contagem] !== undefined) {
-            stats.contagem[sev as keyof typeof stats.contagem]++;
-          }
+          item.erros++;
+          if (sev === 'LEVE') { item.L++; item.pesoTotal += config.pesos.LEVE; }
+          if (sev === 'MEDIO') { item.M++; item.pesoTotal += config.pesos.MEDIO; }
+          if (sev === 'GRAVE') { item.G++; item.pesoTotal += config.pesos.GRAVE; }
+          if (sev === 'GRAVISSIMO') { item.GG++; item.pesoTotal += config.pesos.GRAVISSIMO; }
         }
       });
 
-      // Cálculo de Score Final (Justiça)
-      const resultado = Array.from(mapa.values()).map(a => {
-        const percAcerto = ((a.total - a.errados) / a.total) * 100;
-        // O Score Final penaliza mais quem tem erros pesados
-        const scoreFinal = 100 - (a.pesosAcumulados / a.total * 10); 
-        return { ...a, percentualAcerto: percAcerto, scoreFinal: scoreFinal };
-      }).sort((a, b) => b.scoreFinal - a.scoreFinal);
+      const calculado = Array.from(mapa.values()).map(a => {
+        const acerto = ((a.total - a.erros) / a.total) * 100;
+        // Score para o ranking: 100 - (penalidade média)
+        const score = 100 - (a.pesoTotal / a.total);
+        
+        // Achar bônus
+        const bonus = config.bonificacoes
+          .filter(b => acerto >= b.minAcerto)
+          .sort((x, y) => y.minAcerto - x.minAcerto)[0];
 
-      // Regra de Ouro: Top 20 + Acerto > 90%
-      const final = resultado.map((item, index) => ({
+        return { ...a, acerto, score, bonus: bonus?.premio || 0, catBonus: bonus?.categoria || '-' };
+      }).sort((a, b) => b.score - a.score);
+
+      setListaOriginal(calculado.map((item, idx) => ({
         ...item,
-        rank: index + 1,
-        homeOffice: (index + 1) <= 20 && item.percentualAcerto >= 90
-      }));
-
-      setRanking(final);
+        rank: idx + 1,
+        isHO: (idx + 1) <= config.vagasHO && item.acerto >= config.acertoCorteHO
+      })));
     };
     reader.readAsBinaryString(file);
   };
 
-  return (
-    <div style={{ padding: '20px', fontFamily: 'sans-serif', backgroundColor: '#f0f2f5' }}>
-      <h1>📊 Gestão de Qualidade & Home Office</h1>
-      <input type="file" onChange={processarPlanilha} accept=".xlsx, .csv" />
+  // --- FILTRAGEM ---
+  const listaFiltrada = useMemo(() => {
+    return listaOriginal.filter(it => {
+      const bateNome = it.nome.toLowerCase().includes(filtroNome.toLowerCase());
+      const bateStatus = filtroStatus === 'Todos' || 
+                        (filtroStatus === 'HO' && it.isHO) || 
+                        (filtroStatus === 'Presencial' && !it.isHO);
+      return bateNome && bateStatus;
+    });
+  }, [listaOriginal, filtroNome, filtroStatus]);
 
-      <div style={{ marginTop: '20px', overflowX: 'auto' }}>
-        <table style={{ width: '100%', borderCollapse: 'collapse', background: '#fff' }}>
-          <thead>
-            <tr style={{ background: '#333', color: '#fff' }}>
-              <th>Pos</th>
-              <th>Analista</th>
-              <th>Total</th>
-              <th>% Acerto</th>
-              <th>L</th>
-              <th>M</th>
-              <th>G</th>
-              <th>GG</th>
-              <th>Situação</th>
-            </tr>
-          </thead>
-          <tbody>
-            {ranking.map((res) => (
-              <tr key={res.nome} style={{ borderBottom: '1px solid #ddd', textAlign: 'center' }}>
-                <td>{res.rank}º</td>
-                <td style={{ textAlign: 'left', padding: '10px' }}>{res.nome}</td>
-                <td>{res.total}</td>
-                <td style={{ fontWeight: 'bold' }}>{res.percentualAcerto.toFixed(1)}%</td>
-                <td style={{ color: 'blue' }}>{res.contagem.LEVE}</td>
-                <td style={{ color: 'orange' }}>{res.contagem.MEDIO}</td>
-                <td style={{ color: 'red' }}>{res.contagem.GRAVE}</td>
-                <td style={{ color: 'purple', fontWeight: 'bold' }}>{res.contagem.GRAVISSIMO}</td>
-                <td>
-                  <b style={{ color: res.homeOffice ? 'green' : 'red' }}>
-                    {res.homeOffice ? '🏠 HOME OFFICE' : '🏢 PRESENCIAL'}
-                  </b>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+  return (
+    <div style={{ padding: '20px', fontFamily: 'sans-serif', backgroundColor: '#f8f9fa' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <h1>🛡️ Portal de Qualidade</h1>
+        <button 
+          onClick={() => setShowConfig(!showConfig)}
+          style={{ padding: '10px 20px', cursor: 'pointer', borderRadius: '5px', border: '1px solid #ccc' }}
+        >
+          {showConfig ? 'Voltar para Dashboard' : '⚙️ Configurar Regras'}
+        </button>
       </div>
+
+      {showConfig ? (
+        // --- TELA DE CONFIGURAÇÃO ---
+        <div style={{ background: '#white', padding: '20px', borderRadius: '8px', border: '1px solid #ddd' }}>
+          <h2>Configurações do Sistema</h2>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px' }}>
+            <div>
+              <h3>Regras de Home Office</h3>
+              <label>Limite de Vagas: </label>
+              <input type="number" value={config.vagasHO} onChange={e => setConfig({...config, vagasHO: Number(e.target.value)})} /><br/><br/>
+              <label>% Mínima de Acerto: </label>
+              <input type="number" value={config.acertoCorteHO} onChange={e => setConfig({...config, acertoCorteHO: Number(e.target.value)})} />
+            </div>
+            <div>
+              <h3>Pesos de Erro</h3>
+              <label>Leve: </label> <input type="number" value={config.pesos.LEVE} onChange={e => setConfig({...config, pesos: {...config.pesos, LEVE: Number(e.target.value)}})} /><br/>
+              <label>Médio: </label> <input type="number" value={config.pesos.MEDIO} onChange={e => setConfig({...config, pesos: {...config.pesos, MEDIO: Number(e.target.value)}})} /><br/>
+              <label>Grave: </label> <input type="number" value={config.pesos.GRAVE} onChange={e => setConfig({...config, pesos: {...config.pesos, GRAVE: Number(e.target.value)}})} /><br/>
+              <label>Gravíssimo: </label> <input type="number" value={config.pesos.GRAVISSIMO} onChange={e => setConfig({...config, pesos: {...config.pesos, GRAVISSIMO: Number(e.target.value)}})} />
+            </div>
+          </div>
+        </div>
+      ) : (
+        // --- DASHBOARD PRINCIPAL ---
+        <>
+          <div style={{ margin: '20px 0', padding: '15px', background: '#fff', borderRadius: '8px' }}>
+            <input type="file" onChange={processarPlanilha} style={{ marginBottom: '15px' }} />
+            <div style={{ display: 'flex', gap: '10px' }}>
+              <input 
+                placeholder="Filtrar por Analista..." 
+                value={filtroNome} 
+                onChange={e => setFiltroNome(e.target.value)}
+                style={{ padding: '8px', flex: 1 }}
+              />
+              <select value={filtroStatus} onChange={e => setFiltroStatus(e.target.value)} style={{ padding: '8px' }}>
+                <option value="Todos">Todos os Status</option>
+                <option value="HO">Apenas Home Office</option>
+                <option value="Presencial">Apenas Presencial</option>
+              </select>
+            </div>
+          </div>
+
+          <table style={{ width: '100%', borderCollapse: 'collapse', background: '#fff' }}>
+            <thead style={{ background: '#f2f2f2' }}>
+              <tr>
+                <th>Rank</th>
+                <th>Analista</th>
+                <th>Acerto %</th>
+                <th>L</th>
+                <th>M</th>
+                <th>G</th>
+                <th>GG</th>
+                <th>Bônus</th>
+                <th>Situação</th>
+              </tr>
+            </thead>
+            <tbody>
+              {listaFiltrada.map((it) => (
+                <tr key={it.nome} style={{ borderBottom: '1px solid #eee', textAlign: 'center' }}>
+                  <td>{it.rank}º</td>
+                  <td style={{ textAlign: 'left', padding: '10px' }}>{it.nome}</td>
+                  <td style={{ fontWeight: 'bold' }}>{it.acerto.toFixed(1)}%</td>
+                  <td style={{ color: '#2980b9' }}>{it.L}</td>
+                  <td style={{ color: '#f39c12' }}>{it.M}</td>
+                  <td style={{ color: '#e67e22' }}>{it.G}</td>
+                  <td style={{ color: '#c0392b' }}>{it.GG}</td>
+                  <td style={{ color: '#27ae60' }}>{it.bonus > 0 ? `R$ ${it.bonus}` : '-'}</td>
+                  <td>
+                    <span style={{ 
+                      padding: '4px 8px', borderRadius: '4px', color: '#fff',
+                      background: it.isHO ? '#27ae60' : '#e74c3c'
+                    }}>
+                      {it.isHO ? 'Home Office' : 'Presencial'}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
     </div>
   );
 }
